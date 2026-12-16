@@ -672,3 +672,150 @@ describe("echo > bus messages are checked and scoped to their store (bug 330)", 
 		}
 	});
 });
+
+describe("echo > a delayed L2 read does not bring back an invalidated value (bug 036)", () => {
+	/**
+	 * A shared L2 whose next read takes its answer at once but hands it back
+	 * only when the test says so: the window in which a peer's invalidation
+	 * lands between the L2 read and the L1 promotion.
+	 */
+	class HeldL2 extends MemoryDriver {
+		#hold: Promise<void> | undefined;
+		#release: (() => void) | undefined;
+		#captured: (() => void) | undefined;
+		captured: Promise<void> = Promise.resolve();
+
+		holdNextRead(): void {
+			this.#hold = new Promise((resolve) => {
+				this.#release = resolve;
+			});
+			this.captured = new Promise((resolve) => {
+				this.#captured = resolve;
+			});
+		}
+
+		release(): void {
+			this.#release?.();
+		}
+
+		override async getEntry<T = unknown>(key: string) {
+			const answer = this.getEntrySync<T>(key);
+			const hold = this.#hold;
+			this.#hold = undefined;
+			this.#captured?.();
+			if (hold) await hold;
+			return answer;
+		}
+	}
+
+	async function pair(): Promise<{
+		l2: HeldL2;
+		reader: TieredDriver;
+		readerL1: MemoryDriver;
+		writer: TieredDriver;
+	}> {
+		const l2 = new HeldL2();
+		const { bus } = echoingBus();
+		const readerL1 = new MemoryDriver();
+		const reader = new TieredDriver({ l1: readerL1, l2, bus });
+		const writer = new TieredDriver({ l1: new MemoryDriver(), l2, bus });
+		await reader.connect();
+		await writer.connect();
+		return { l2, reader, readerL1, writer };
+	}
+
+	it("a peer write that lands during the read wins", async () => {
+		const { l2, reader, readerL1, writer } = await pair();
+		await l2.set("k", "old");
+
+		l2.holdNextRead();
+		const slow = reader.get("k");
+		await l2.captured;
+		await writer.set("k", "new");
+		await settled();
+		expect(await l2.get("k")).toBe("new");
+		expect(await readerL1.get("k")).toBeNull();
+
+		l2.release();
+		// The read began before the write: answering the old value is fine.
+		expect(await slow).toBe("old");
+		await settled();
+
+		expect(await readerL1.get("k")).toBeNull();
+		expect(await reader.get("k")).toBe("new");
+	});
+
+	it("a peer delete that lands during the read wins", async () => {
+		const { l2, reader, writer } = await pair();
+		await l2.set("k", "old");
+
+		l2.holdNextRead();
+		const slow = reader.get("k");
+		await l2.captured;
+		await writer.delete("k");
+		await settled();
+		l2.release();
+		await slow;
+
+		expect(await reader.get("k")).toBeNull();
+	});
+
+	it("a peer flush that lands during the read wins", async () => {
+		const { l2, reader, writer } = await pair();
+		await l2.set("k", "old");
+
+		l2.holdNextRead();
+		const slow = reader.get("k");
+		await l2.captured;
+		await writer.flush();
+		await settled();
+		l2.release();
+		await slow;
+
+		expect(await reader.get("k")).toBeNull();
+	});
+
+	it("a peer deleteByTag that lands during the read wins", async () => {
+		const { l2, reader, writer } = await pair();
+		await l2.setEntry("k", "old", { tags: ["t"] });
+
+		l2.holdNextRead();
+		const slow = reader.get("k");
+		await l2.captured;
+		await writer.deleteByTag(["t"]);
+		await settled();
+		l2.release();
+		await slow;
+
+		expect(await reader.get("k")).toBeNull();
+	});
+
+	it("a write on the same instance during the read wins", async () => {
+		const { l2, reader } = await pair();
+		await l2.set("k", "old");
+
+		l2.holdNextRead();
+		const slow = reader.get("k");
+		await l2.captured;
+		await reader.set("k", "new");
+		l2.release();
+		await slow;
+
+		expect(await reader.get("k")).toBe("new");
+	});
+
+	it("still promotes when nothing touched the key", async () => {
+		const { l2, reader, readerL1, writer } = await pair();
+		await l2.set("k", "v");
+
+		l2.holdNextRead();
+		const slow = reader.get("k");
+		await l2.captured;
+		await writer.set("other", "x");
+		await settled();
+		l2.release();
+
+		expect(await slow).toBe("v");
+		expect(await readerL1.get("k")).toBe("v");
+	});
+});

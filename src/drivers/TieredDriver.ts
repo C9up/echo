@@ -216,6 +216,20 @@ export class TieredDriver implements TaggableDriver {
 	#breakerUntil = 0;
 	/** Whether the last L2 call failed — so an outage is reported once, not per call. */
 	#l2Failing = false;
+	/**
+	 * Reads waiting on L2, by key, each with the number of invalidations of
+	 * that key seen since the first of them began. A promotion compares it
+	 * with what it saw before its L2 read: an L2 answer taken before a write
+	 * or a delete is older than that change, and copying it into L1 brought the
+	 * invalidated value back for as long as the copy lived (forever without a
+	 * TTL). Only keys with a read in flight are tracked, so it stays bounded.
+	 */
+	readonly #reads = new Map<
+		string,
+		{ readers: number; invalidations: number }
+	>();
+	/** Invalidations of many keys at once (flush, clear, deleteByTag). */
+	#bulkInvalidations = 0;
 
 	constructor(options: TieredDriverOptions) {
 		this.#l1 = options.l1;
@@ -236,11 +250,13 @@ export class TieredDriver implements TaggableDriver {
 			if (this.#store !== undefined && message.store !== this.#store) return;
 			// Peer invalidation: only the local L1 needs clearing (L2 is shared).
 			if (message.type === "clear") {
-				this.#invalidate("flush", () => this.#l1.flush(message.prefix));
+				this.#bulkInvalidations++;
+				void this.#invalidate("flush", () => this.#l1.flush(message.prefix));
 				return;
 			}
 			for (const key of message.keys) {
-				this.#invalidate(key, () => this.#l1.delete(key));
+				this.#invalidated(key);
+				void this.#invalidate(key, () => this.#l1.delete(key));
 			}
 		};
 	}
@@ -294,8 +310,10 @@ export class TieredDriver implements TaggableDriver {
 	 * case is one stale read window on this instance, and a retry loop against
 	 * a driver that is already failing buys nothing.
 	 */
-	#invalidate(what: string, run: () => Promise<unknown>): void {
-		void (async () => run())().catch((error: unknown) => {
+	#invalidate(what: string, run: () => Promise<unknown>): Promise<void> {
+		return (async () => {
+			await run();
+		})().catch((error: unknown) => {
 			process.stderr.write(
 				`[echo] tiered L1 invalidation of '${what}' failed; the local copy may be stale until it expires: ${
 					error instanceof Error ? error.message : String(error)
@@ -358,10 +376,41 @@ export class TieredDriver implements TaggableDriver {
 		}
 	}
 
+	/** Count an invalidation of `key` against the reads waiting on it. */
+	#invalidated(key: string): void {
+		const read = this.#reads.get(key);
+		if (read) read.invalidations++;
+	}
+
 	async getEntry<T = unknown>(key: string): Promise<CacheEntry<T> | null> {
 		const l1 = await readEntry<T>(this.#l1, key);
 		if (l1 && !l1.stale) return l1;
 
+		const read = this.#reads.get(key) ?? { readers: 0, invalidations: 0 };
+		read.readers++;
+		this.#reads.set(key, read);
+		const seen = read.invalidations;
+		const bulkSeen = this.#bulkInvalidations;
+		const unchanged = (): boolean =>
+			read.invalidations === seen && this.#bulkInvalidations === bulkSeen;
+		try {
+			return await this.#readL2<T>(key, l1, unchanged);
+		} finally {
+			read.readers--;
+			if (read.readers === 0) this.#reads.delete(key);
+		}
+	}
+
+	/**
+	 * The L2 half of {@link getEntry}. `unchanged` says whether the key is
+	 * still as it was when the L2 read began: once it is not, the answer is
+	 * returned to this caller (its read did begin first) but never promoted.
+	 */
+	async #readL2<T>(
+		key: string,
+		l1: CacheEntry<T> | null,
+		unchanged: () => boolean,
+	): Promise<CacheEntry<T> | null> {
 		// A failed L2 read is a miss: the stale L1 copy, if any, still serves.
 		const { value: l2 } = await this.#onL2(
 			"read",
@@ -369,6 +418,7 @@ export class TieredDriver implements TaggableDriver {
 			null,
 		);
 		if (l2 && !l2.stale) {
+			if (!unchanged()) return l2;
 			// Promote a fresh L2 hit into L1 — preserving the remaining logical TTL
 			// so L1 cannot outlive L2 (a promotion with no TTL left an immortal L1
 			// entry that kept serving a value the L2 had already expired).
@@ -390,6 +440,11 @@ export class TieredDriver implements TaggableDriver {
 			}
 			// expiresAt === 0 → the L2 entry genuinely never expires → promote as-is.
 			await writeEntry(this.#l1, key, l2.value, opts);
+			// An invalidation that came in while an asynchronous L1 was still
+			// taking the copy may have been applied before it: take it back out.
+			if (!unchanged()) {
+				await this.#invalidate(key, () => this.#l1.delete(key));
+			}
 			return l2;
 		}
 		if (l2) return l2; // stale L2 (grace)
@@ -412,6 +467,7 @@ export class TieredDriver implements TaggableDriver {
 		value: unknown,
 		options: DriverSetOptions,
 	): Promise<void> {
+		this.#invalidated(key);
 		const l1 = await settle(() => writeEntry(this.#l1, key, value, options));
 		const l2 = await settle(() =>
 			this.#onL2(
@@ -440,6 +496,7 @@ export class TieredDriver implements TaggableDriver {
 	}
 
 	async delete(key: string): Promise<boolean> {
+		this.#invalidated(key);
 		const l1 = await settle(() => this.#l1.delete(key));
 		const l2 = await this.#invalidateL2("delete", () => this.#l2.delete(key));
 		if (l2.ok) {
@@ -456,6 +513,7 @@ export class TieredDriver implements TaggableDriver {
 	}
 
 	async flush(prefix?: string): Promise<void> {
+		this.#bulkInvalidations++;
 		const l1 = await settle(() => this.#l1.flush(prefix));
 		const l2 = await this.#invalidateL2("flush", () => this.#l2.flush(prefix));
 		if (l2.ok) {
@@ -495,6 +553,7 @@ export class TieredDriver implements TaggableDriver {
 				"TieredDriver.deleteByTag requires both tiers to be taggable",
 			]);
 		}
+		this.#bulkInvalidations++;
 		const local = await settle(() => l1.deleteByTag(tags));
 		const shared = await this.#invalidateL2("deleteByTag", () =>
 			l2.deleteByTag(tags),
