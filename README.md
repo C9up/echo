@@ -28,7 +28,7 @@ providers: [
 ```ts
 // config/cache.ts
 import { defineConfig, drivers, store } from '@c9up/echo'
-import env from '#start/env'
+import env from '#start/env.js'
 
 export default defineConfig({
   default: env.get('CACHE_STORE'),

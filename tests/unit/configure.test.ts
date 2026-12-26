@@ -97,6 +97,13 @@ describe("echo > configure", () => {
 		}
 	});
 
+	it("imports start/env with its extension, which Node requires", async () => {
+		const { files, codemods } = fakeCodemods();
+		await configure(codemods);
+
+		expect(files[0]?.content).toContain("from '#start/env.js'");
+	});
+
 	it("writes a config that imports from the package it configures", async () => {
 		const { files, codemods } = fakeCodemods();
 
