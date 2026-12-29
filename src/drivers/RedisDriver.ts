@@ -149,8 +149,7 @@ function isEnvelope(x: unknown): x is Envelope {
  * the client is not.
  */
 export type RedisClientSource =
-	| RedisClient
-	| (() => RedisClient | Promise<RedisClient>);
+	RedisClient | (() => RedisClient | Promise<RedisClient>);
 
 export class RedisDriver implements TaggableDriver {
 	#source: RedisClientSource;
